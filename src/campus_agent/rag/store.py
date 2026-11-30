@@ -37,18 +37,18 @@ class KnowledgeStore:
 
     def sync(self, chunks: list[DocumentChunk], batch_size: int = 16) -> int:
         desired = {chunk.chunk_id for chunk in chunks}
-        existing = self._collection.get(include=[])["ids"]
-        stale = sorted(set(existing) - desired)
-        if stale:
-            self._collection.delete(ids=stale)
-        for start in range(0, len(chunks), batch_size):
-            batch = chunks[start : start + batch_size]
+        existing = set(self._collection.get(include=[])["ids"])
+        missing = [chunk for chunk in chunks if chunk.chunk_id not in existing]
+        for start in range(0, len(missing), batch_size):
+            batch = missing[start : start + batch_size]
             self._collection.upsert(
                 ids=[chunk.chunk_id for chunk in batch],
                 documents=[chunk.text for chunk in batch],
                 metadatas=[chunk.metadata() for chunk in batch],
                 embeddings=self._embedder.embed([chunk.text for chunk in batch]),
             )
+        if stale := sorted(existing - desired):
+            self._collection.delete(ids=stale)
         return len(chunks)
 
     def count(self) -> int:

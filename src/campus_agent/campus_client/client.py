@@ -124,7 +124,16 @@ class CampusTrainClient:
                 f"CampusTrain request failed for {path}: {safe_message(error)}"
             ) from error
         if response.status_code >= 400:
-            raise CampusHttpError(response.status_code, path, "响应状态异常")
+            try:
+                error_body = response.json()
+            except ValueError:
+                error_body = None
+            detail = error_body.get("message") if isinstance(error_body, Mapping) else None
+            raise CampusHttpError(
+                response.status_code, path,
+                detail if isinstance(detail, str) else "响应状态异常",
+                response.headers.get("x-trace-id"),
+            )
         try:
             envelope = response.json()
         except ValueError as error:
@@ -132,7 +141,9 @@ class CampusTrainClient:
         if not isinstance(envelope, Mapping):
             raise CampusHttpError(response.status_code, path, "响应不是对象")
         code = envelope.get("code")
-        if code not in (None, 0, 200):
+        if code is None:
+            raise CampusHttpError(response.status_code, path, "响应缺少业务状态")
+        if code not in (0, 200):
             raise CampusBusinessError(code, str(envelope.get("message", "业务请求失败")), path)
         return envelope.get("data")
 

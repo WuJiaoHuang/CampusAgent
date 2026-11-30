@@ -80,6 +80,25 @@ class PendingActionStore:
         ).fetchone()
         return self.get(row[0], thread_id, user_id) if row else None
 
+    def get_latest(self, thread_id: str, user_id: str) -> dict[str, Any] | None:
+        row = self._connection.execute(
+            "SELECT operation_id FROM pending_actions WHERE thread_id=? AND user_id=? "
+            "ORDER BY rowid DESC LIMIT 1", (thread_id, user_id),
+        ).fetchone()
+        return self.get(row[0], thread_id, user_id) if row else None
+
+    def expire(
+        self, operation_id: str, thread_id: str, user_id: str, ttl_seconds: int
+    ) -> bool:
+        with self._connection:
+            cursor = self._connection.execute(
+                "UPDATE pending_actions SET status='EXPIRED',updated_at=CURRENT_TIMESTAMP "
+                "WHERE operation_id=? AND thread_id=? AND user_id=? AND status='PREPARED' "
+                "AND unixepoch(created_at) <= unixepoch('now') - ?",
+                (operation_id, thread_id, user_id, ttl_seconds),
+            )
+        return cursor.rowcount == 1
+
     def approve(self, operation_id: str, thread_id: str, user_id: str) -> bool:
         cursor = self._connection.execute(
             "UPDATE pending_actions SET status='CONFIRMED',updated_at=CURRENT_TIMESTAMP "

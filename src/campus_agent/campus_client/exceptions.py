@@ -26,10 +26,15 @@ class CampusTransportError(CampusClientError):
 class CampusHttpError(CampusClientError):
     """The Gateway returned an unsuccessful HTTP status."""
 
-    def __init__(self, status_code: int, path: str, detail: str = "") -> None:
+    def __init__(
+        self, status_code: int, path: str, detail: str = "", trace_id: str | None = None
+    ) -> None:
         self.status_code = status_code
         self.path = path
         self.detail = safe_message(detail)
+        self.trace_id = (
+            trace_id if trace_id and re.fullmatch(r"[a-fA-F0-9]{32}", trace_id) else None
+        )
         super().__init__(f"CampusTrain HTTP {status_code} for {path}: {self.detail}".strip())
 
 

@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import jwt
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field, create_model
 
 from campus_agent.agent import AgentService
@@ -26,7 +26,26 @@ class RetrieverAdapter:
             raise ValueError("top_k must be between 1 and 10")
         import asyncio
 
-        results = await asyncio.to_thread(self.store.search, query, top_k)
+        if not any(word in query for word in (
+            "如何", "怎么", "怎样", "条件", "规则", "限制", "要求", "多久", "截止",
+            "为什么", "?", "？", "能否", "可以吗", "是否可以",
+        )):
+            return []
+        if "取消" in query and "报名" in query:
+            sources = {"cancellation_rules.md"}
+        elif any(word in query for word in ("学习进度", "完成度", "图文", "视频", "完成课时")):
+            sources = {"learning_rules.md", "faq.md"}
+        elif "报名" in query:
+            sources = {"enrollment_rules.md"}
+        elif any(word in query for word in ("目录", "章节", "课时", "培训详情")):
+            sources = {"faq.md"}
+        else:
+            return []
+        results = await asyncio.to_thread(self.store.search, query, min(self.store.count(), 16))
+        results = [
+            item for item in results
+            if item.source_path in sources and item.source_refs and item.distance <= 0.5
+        ][:top_k]
         return [
             {
                 "text": item.text,
@@ -98,11 +117,10 @@ async def lifespan(_app):
             settings.embedding_model, settings.model_cache_dir, settings.embedding_batch_size
         )
         store = KnowledgeStore(settings.vector_db_path, embedder)
-        if store.count() == 0:
-            chunks = load_markdown_chunks(settings.knowledge_dir)
-            if not chunks:
-                raise RuntimeError("知识库为空，请先运行 uv run campus-agent-rag build")
-            store.sync(chunks, settings.embedding_batch_size)
+        chunks = load_markdown_chunks(settings.knowledge_dir)
+        if not chunks:
+            raise RuntimeError("知识库为空，请检查知识目录")
+        store.sync(chunks, settings.embedding_batch_size)
 
         adapter = RetrieverAdapter(store)
 
@@ -141,7 +159,7 @@ async def lifespan(_app):
 
 app = FastAPI(title="CampusAgent", version="0.1.0", lifespan=lifespan)
 
-
+###继承 BaseModel 可以让一个普通的 Python 类具备数据校验、类型转换、序列化等
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     session_id: str = Field(min_length=1, max_length=128)
@@ -179,6 +197,19 @@ async def confirm(request: ConfirmationRequest, authorization: str | None = Head
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail="确认操作失败") from exc
+
+
+@app.get("/agent/operation")
+async def operation(
+    session_id: str = Query(min_length=1, max_length=128),
+    operation_id: str | None = Query(default=None, min_length=1, max_length=64),
+    authorization: str | None = Header(default=None),
+):
+    token = _bearer_jwt(authorization)
+    try:
+        return await service.operation_status(session_id, token, operation_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
 
 
 def _bearer_jwt(authorization: str | None) -> str:

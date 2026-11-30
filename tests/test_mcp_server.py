@@ -107,11 +107,38 @@ async def test_tools_are_discoverable_and_map_arguments():
     assert result.structured_content["data"]["page"] == 2
     assert client.calls[-1] == ("enrollments", {"page": 2, "size": 20, "status": 1})
     await server.call_tool("search_trainings", {"title": "Java"})
-    assert client.calls[-1] == ("search", {"title": "Java", "page": 1, "size": 20, "status": 1})
+    assert client.calls[-4:] == [
+        ("search", {"title": title, "page": 1, "size": 20, "status": 1})
+        for title in ("Java", "Spring", "后端", "微服务")
+    ]
     created = await server.call_tool("create_enrollment", {"training_id": 1})
     assert created.structured_content["data"]["enrollment_id"] == 9001
     await server.call_tool("cancel_enrollment", {"enrollment_id": 9001})
     assert client.calls[-1] == ("cancel", 9001)
+
+
+@pytest.mark.anyio
+async def test_java_recommendation_filters_capacity_time_and_state_before_fallback():
+    class CandidateClient(FakeClient):
+        async def search_trainings(self, **kwargs):
+            self.calls.append(kwargs["title"])
+            base = {"status": 1, "capacity": 2, "enrolledCount": 0}
+            records = (
+                [
+                    {**base, "id": 1, "enrolledCount": 2},
+                    {**base, "id": 2, "enrollEndTime": "2000-01-01T00:00:00"},
+                    {**base, "id": 3, "status": 2},
+                    {**base, "id": 4, "enrollStartTime": "2099-01-01T00:00:00"},
+                ] if kwargs["title"] == "Java" else [{**base, "id": 5}]
+            )
+            return {"records": records}
+
+    client = CandidateClient()
+    response = await create_server(client).call_tool("search_trainings", {"title": "Java"})
+    data = response.structured_content["data"]
+    assert client.calls == ["Java", "Spring"]
+    assert [record["id"] for record in data["enrollmentCandidates"]] == [5]
+    assert data["relatedKeyword"] == "Spring"
 
 
 @pytest.mark.anyio

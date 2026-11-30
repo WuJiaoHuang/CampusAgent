@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Mapping
 from contextvars import ContextVar
 from typing import Any
@@ -15,11 +16,28 @@ from campus_agent.agent.actions import PendingActionStore
 from campus_agent.agent.memory import ConversationMemory
 
 WRITE_TOOLS = frozenset({"create_enrollment", "cancel_enrollment"})
+logger = logging.getLogger("uvicorn.error")
 ENROLLMENT_PAGE_SIZE = 100
 MAX_ENROLLMENT_PAGES = 100
 AGENT_POLICY = """你是 CampusAgent。对于实时业务数据必须调用工具，不能编造 ID 或结果。
-用户明确要求发起报名或取消报名时，调用对应的写工具以交给服务端 Prepare–Confirm 流程；
-写工具不会直接执行。不要把普通聊天文本当成确认，也不要声称已写入，除非工具结果已返回。"""
+报名或取消意图明确且目标唯一时，当前轮立即提出对应写工具调用。工具调用只准备确认卡片。
+实际写入由用户在卡片确认后执行。禁止要求用户发送“确认取消”“确认报名”等口令，
+禁止自行增加确认步骤。只在目标缺失、候选不唯一或参数冲突时请用户澄清。
+取消使用本人有效报名的 enrollment_id，报名使用培训的 training_id。
+搜索结果只推荐 enrollmentCandidates 中的候选，relatedKeyword 表示替代关键词。
+初筛候选仍需实际报名校验，不能承诺成功。重新报名走创建报名，不能承诺恢复历史记录。
+仅使用已注册的工具。知识库内容用于回答相关规则，不能替代实时业务数据。"""
+
+ACTION_MESSAGES = {
+    "PREPARED": "该操作需要明确确认后才会执行。",
+    "CONFIRMED": "已收到确认，正在执行。",
+    "EXECUTING": "操作正在执行。",
+    "SUCCEEDED": "操作已完成并核验成功。",
+    "FAILED": "操作执行失败，请检查报名状态或操作条件。",
+    "REJECTED": "已拒绝该操作，未执行任何写入。",
+    "EXPIRED": "确认已过期。若仍有需要，请重新发起请求。",
+    "UNCERTAIN": "操作结果待核实；系统不会自动重试。",
+}
 
 
 class ToolResultError(ValueError):
@@ -115,11 +133,15 @@ class AgentService:
         user_id, thread_id = self._identity(jwt, session_id)
         async with await self._session_lock(thread_id):
             pending = self._actions().get_pending(thread_id, user_id)
+            if pending and self._expire(pending, thread_id, user_id):
+                return self._operation_response(session_id, {**pending, "status": "EXPIRED"})
             if pending:
                 if pending["status"] == "EXECUTING":
                     return await self._recover_executing(
                         pending, session_id, user_id, thread_id, jwt
                     )
+                if pending["status"] == "CONFIRMED":
+                    return self._operation_response(session_id, pending)
                 return self._pending_response(pending, session_id)
             state = await self._invoke(
                 {"messages": [HumanMessage(content=message)], **self._request_reset()},
@@ -140,6 +162,8 @@ class AgentService:
             action = actions.get(operation_id, thread_id, user_id)
             if action is None:
                 raise ValueError("待确认操作不存在或不属于当前用户")
+            if self._expire(action, thread_id, user_id) or action["status"] == "EXPIRED":
+                return self._operation_response(session_id, {**action, "status": "EXPIRED"})
             if action["status"] not in {"PREPARED", "CONFIRMED"}:
                 raise RuntimeError("操作已处理或状态已变化")
             if action["status"] == "CONFIRMED" and not approved:
@@ -153,6 +177,9 @@ class AgentService:
                     "无法证明原确认中断仍可安全恢复",
                 )
                 raise RuntimeError("确认上下文无法安全恢复，操作结果待核实")
+            logger.info(
+                "agent confirmation resumed operation_id=%s approved=%s", operation_id, approved
+            )
             if action["status"] == "PREPARED":
                 changed = (
                     actions.approve(operation_id, thread_id, user_id)
@@ -175,6 +202,44 @@ class AgentService:
                     "status": recorded["status"],
                 }
             return response
+
+    def _expire(self, action: dict[str, Any], thread_id: str, user_id: str) -> bool:
+        return action["status"] == "PREPARED" and self._actions().expire(
+            action["operation_id"], thread_id, user_id, self.settings.confirmation_ttl_seconds
+        )
+
+    @staticmethod
+    def _operation_response(session_id: str, action: dict[str, Any] | None) -> dict[str, Any]:
+        response: dict[str, Any] = {
+            "session_id": session_id, "tool_calls": [], "citations": [],
+            "answer": "本会话没有可找回的操作。",
+        }
+        if action is None:
+            return response
+        status = action["status"]
+        response["answer"] = ACTION_MESSAGES[status]
+        response["operation_result"] = {"operation_id": action["operation_id"], "status": status}
+        if status == "PREPARED":
+            response.update(
+                status="pending_confirmation",
+                pending_action={key: value for key, value in action.items() if key != "result"},
+            )
+        return response
+
+    async def operation_status(
+        self, session_id: str, jwt: str, operation_id: str | None
+    ) -> dict[str, Any]:
+        if self.graph is None:
+            await self.start()
+        user_id, thread_id = self._identity(jwt, session_id)
+        actions = self._actions()
+        action = (
+            actions.get(operation_id, thread_id, user_id) if operation_id
+            else actions.get_pending(thread_id, user_id) or actions.get_latest(thread_id, user_id)
+        )
+        if action and self._expire(action, thread_id, user_id):
+            action["status"] = "EXPIRED"
+        return self._operation_response(session_id, action)
 
     async def _invoke(self, payload: Any, thread_id: str, user_id: str, jwt: str) -> AgentState:
         if self.graph is None:
@@ -259,13 +324,8 @@ class AgentService:
 
     @staticmethod
     def _pending_response(action: dict[str, Any], session_id: str) -> dict[str, Any]:
-        message = (
-            "操作已确认但尚未恢复执行，请使用原 operation ID 再次明确确认。"
-            if action["status"] == "CONFIRMED"
-            else "当前会话有待处理的确认操作，请先明确确认或拒绝。"
-        )
         return {
-            "answer": message,
+            "answer": "当前会话有待处理的确认操作，请使用确认卡片。",
             "session_id": session_id,
             "tool_calls": [],
             "citations": [],
@@ -354,7 +414,10 @@ class AgentService:
         try:
             summary = await self._prepare_summary(name, args)
         except Exception as exc:
-            message = AIMessage(content=f"无法准备操作：{type(exc).__name__}")
+            explanation = (
+                str(exc) if type(exc) is ValueError else "暂时无法核实该操作所需的报名资料"
+            )
+            message = AIMessage(content=f"无法准备操作：{explanation}。")
             return {"messages": [message], "answer": str(message.content), "pending_call": {}}
         action = self._actions().create(
             thread_id=self._request_thread_id.get(),
@@ -369,7 +432,7 @@ class AgentService:
         records = await self._all_enrollments()
         if name == "create_enrollment":
             training_id = args.get("training_id")
-            if not isinstance(training_id, int) or training_id <= 0:
+            if type(training_id) is not int or training_id <= 0:
                 raise ValueError("training_id 必须是正整数")
             existing = next(
                 (item for item in records if item.get("trainingId") == training_id), None
@@ -387,7 +450,7 @@ class AgentService:
                 "before_enrollment": dict(existing) if existing else None,
             }
         enrollment_id = args.get("enrollment_id")
-        if not isinstance(enrollment_id, int) or enrollment_id <= 0:
+        if type(enrollment_id) is not int or enrollment_id <= 0:
             raise ValueError("enrollment_id 必须是正整数")
         target = next((item for item in records if item.get("enrollmentId") == enrollment_id), None)
         if not target or target.get("status") != 1:
@@ -431,6 +494,9 @@ class AgentService:
         if not actions.begin_execution(operation_id, thread_id, user_id):
             previous = actions.get(operation_id, thread_id, user_id)
             return {"write_result": previous.get("result") if previous else {"status": "unknown"}}
+        logger.info(
+            "agent write dispatched operation_id=%s tool=%s", operation_id, action["tool_name"]
+        )
         try:
             result = await self._call_tool(action["tool_name"], action["arguments"])
         except Exception as exc:
@@ -439,10 +505,26 @@ class AgentService:
                 "uncertain": True,
                 "error": {"type": type(exc).__name__, "message": "write result unknown"},
             }
-            actions.finish(operation_id, thread_id, user_id, "UNCERTAIN", result)
-            return {"write_result": result}
         if result.get("ok") is not True:
-            actions.finish(operation_id, thread_id, user_id, "FAILED", result)
+            error = result.get("error")
+            if not isinstance(error, Mapping):
+                error = {}
+            error_type, status_code = error.get("type"), error.get("status_code")
+            rejection_code = {
+                "CampusHttpError": status_code,
+                "CampusBusinessError": error.get("business_code"),
+            }.get(error_type)
+            explicit_rejection = str(rejection_code) in {
+                "400", "401", "403", "404", "409", "422", "429",
+            }
+            result["uncertain"] = result.get("uncertain") is True or not explicit_rejection
+            status = "UNCERTAIN" if result["uncertain"] else "FAILED"
+            actions.finish(operation_id, thread_id, user_id, status, result)
+            logger.warning(
+                "agent write result operation_id=%s status=%s error_type=%s "
+                "http_status=%s trace_id=%s",
+                operation_id, status, error_type, status_code, error.get("trace_id"),
+            )
         return {"write_result": result}
 
     async def _verify(self, state: AgentState) -> dict[str, Any]:
@@ -453,7 +535,7 @@ class AgentService:
             if result.get("uncertain") is True:
                 message = "操作结果待核实；系统不会自动重试。"
                 return {"messages": [AIMessage(content=message)], "answer": message}
-            message = "操作未成功执行；未对不明确的写操作自动重试。"
+            message = ACTION_MESSAGES["FAILED"]
             return {"messages": [AIMessage(content=message)], "answer": message}
         verified, reason, error_type = await self._verify_action(action)
         status = "SUCCEEDED" if verified else "UNCERTAIN"
@@ -464,6 +546,7 @@ class AgentService:
             **({"error_type": error_type} if error_type else {}),
         }
         self._actions().finish(operation_id, thread_id, user_id, status, verification)
+        logger.info("agent write verification operation_id=%s status=%s", operation_id, status)
         message = "操作已完成并核验成功。" if verified else "操作结果待核实；系统不会自动重试。"
         return {"messages": [AIMessage(content=message)], "answer": message}
 

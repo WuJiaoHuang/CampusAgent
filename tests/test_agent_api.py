@@ -17,6 +17,9 @@ class FakeStore:
     def search(self, query, top_k):
         return []
 
+    def sync(self, chunks, batch_size):
+        return len(chunks)
+
 
 class FakeBridge:
     def __init__(self, *args, **kwargs):

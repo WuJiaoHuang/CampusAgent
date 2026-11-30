@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
@@ -57,6 +58,69 @@ def _tools(records, writes):
             coroutine=create, name="create_enrollment", description="创建报名"
         ),
     }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("error", "expected"), [
+    ({"type": "CampusHttpError", "status_code": 503}, "UNCERTAIN"),
+    ({"type": "CampusTransportError"}, "UNCERTAIN"),
+    ({"type": "CampusHttpError", "status_code": 400}, "FAILED"),
+])
+async def test_write_errors_preserve_execution_certainty(tmp_path, error, expected):
+    async def failed_write(training_id: int):
+        writes.append(training_id)
+        return {"ok": False, "error": error}
+
+    writes = []
+    tools = _tools([], writes)
+    tools["create_enrollment"] = StructuredTool.from_function(
+        coroutine=failed_write, name="create_enrollment", description="创建报名"
+    )
+    service = AgentService(
+        Settings(sqlite_path=tmp_path / "write.sqlite3"),
+        llm=CreateEnrollmentLlm(), tools=tools, jwt_decoder=_decoder,
+    )
+    try:
+        proposal = await service.chat("报名培训 7", "same", "user-a")
+        operation_id = proposal["pending_action"]["operation_id"]
+        response = await service.confirm("same", "user-a", operation_id, True)
+        assert response["operation_result"]["status"] == expected
+        with pytest.raises(RuntimeError):
+            await service.confirm("same", "user-a", operation_id, True)
+        assert writes == [7]
+    finally:
+        await service.close()
+
+
+@pytest.mark.anyio
+async def test_expired_proposal_can_be_looked_up_but_cannot_write(tmp_path):
+    writes = []
+    service = AgentService(
+        Settings(sqlite_path=tmp_path / "expire.sqlite3"),
+        llm=CreateEnrollmentLlm(), tools=_tools([], writes), jwt_decoder=_decoder,
+    )
+    try:
+        proposal = await service.chat("报名培训 7", "same", "user-a")
+        operation_id = proposal["pending_action"]["operation_id"]
+        recovery = await service.operation_status("same", "user-a", operation_id)
+        assert recovery["pending_action"]["operation_id"] == operation_id
+        other = await service.operation_status("same", "user-b", operation_id)
+        assert "operation_result" not in other
+        with sqlite3.connect(tmp_path / "expire_actions.sqlite3") as database:
+            database.execute(
+                "UPDATE pending_actions SET created_at='2000-01-01' WHERE operation_id=?",
+                (operation_id,),
+            )
+        expired = await service.confirm("same", "user-a", operation_id, True)
+        assert expired["operation_result"]["status"] == "EXPIRED"
+        recovered = await service.operation_status("same", "user-a", None)
+        assert recovered["operation_result"] == expired["operation_result"]
+        assert "pending_action" not in recovered
+        assert writes == []
+        fresh = await service.chat("重新发起报名培训 7", "same", "user-a")
+        assert fresh["pending_action"]["operation_id"] != operation_id
+    finally:
+        await service.close()
 
 
 @pytest.mark.anyio
@@ -465,7 +529,7 @@ async def test_checkpoint_mismatch_marks_confirmed_operation_uncertain(tmp_path)
     )
     assert service.actions.approve(action["operation_id"], thread_id, "1")
     blocked = await service.chat("继续", "mismatch", "user-a")
-    assert blocked["answer"] == "操作已确认但尚未恢复执行，请使用原 operation ID 再次明确确认。"
+    assert blocked["operation_result"]["status"] == "CONFIRMED"
     assert writes == []
     with pytest.raises(RuntimeError, match="待核实"):
         await service.confirm("mismatch", "user-a", action["operation_id"], True)

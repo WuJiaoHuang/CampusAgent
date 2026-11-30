@@ -11,10 +11,17 @@ from mcp.client.stdio import stdio_client
 
 
 class McpBridge:
+    '''
+    root:MCP Server子进程的工作目录
+    schema 用于缓存 await session.list_tools() 从 MCP Server 获得的工具定义。
+    创建ContextVar对象，把名称设置为mcp_jwt
+    '''
+
     def __init__(self, root: Path, gateway_jwt: str, gateway_url: str) -> None:
         self.root, self.jwt, self.gateway = root, gateway_jwt, gateway_url
         self.schemas: dict[str, Any] = {}
         self._jwt_context: ContextVar[str] = ContextVar("mcp_jwt", default="")
+
 
     def set_jwt(self, token: str):
         return self._jwt_context.set(token)
@@ -22,6 +29,7 @@ class McpBridge:
     def reset_jwt(self, token) -> None:
         self._jwt_context.reset(token)
 
+    ###启动mcp server，获取工具并包装成schema字典形式，关闭server
     async def discover(self) -> list[str]:
         async with stdio_client(self._params()) as (read, write):
             async with ClientSession(read, write) as session:
