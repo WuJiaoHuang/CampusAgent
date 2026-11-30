@@ -101,6 +101,10 @@ async def test_create_requires_interrupt_confirmation_and_verifies(tmp_path):
     )
     completed = next(item for item in results if isinstance(item, dict))
     assert completed["answer"] == "操作已完成并核验成功。"
+    assert completed["operation_result"] == {
+        "operation_id": pending["pending_action"]["operation_id"],
+        "status": "SUCCEEDED",
+    }
     assert writes == [7]
     assert sum(isinstance(item, RuntimeError) for item in results) == 1
     await restarted.close()
@@ -146,6 +150,7 @@ async def test_cancel_rejection_never_calls_write_tool(tmp_path):
         "cancel-session", "user-a", pending["pending_action"]["operation_id"], False
     )
     assert rejected["answer"] == "已拒绝该操作，未执行任何写入。"
+    assert rejected["operation_result"]["status"] == "REJECTED"
     assert writes == []
     await service.close()
 
@@ -428,6 +433,7 @@ async def test_verification_failure_marks_operation_uncertain(
         f"verify-{verification_outcome}", "user-a", pending["pending_action"]["operation_id"], True
     )
     assert result["answer"] == "操作结果待核实；系统不会自动重试。"
+    assert result["operation_result"]["status"] == "UNCERTAIN"
     action = service.actions.get(
         pending["pending_action"]["operation_id"],
         service._identity("user-a", f"verify-{verification_outcome}")[1],

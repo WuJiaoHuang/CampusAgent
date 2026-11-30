@@ -167,7 +167,14 @@ class AgentService:
                 user_id,
                 jwt,
             )
-            return self._response(state, session_id)
+            response = self._response(state, session_id)
+            recorded = actions.get(operation_id, thread_id, user_id)
+            if recorded is not None:
+                response["operation_result"] = {
+                    "operation_id": operation_id,
+                    "status": recorded["status"],
+                }
+            return response
 
     async def _invoke(self, payload: Any, thread_id: str, user_id: str, jwt: str) -> AgentState:
         if self.graph is None:
