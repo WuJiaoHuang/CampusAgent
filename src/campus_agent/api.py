@@ -26,6 +26,10 @@ class RetrieverAdapter:
             raise ValueError("top_k must be between 1 and 10")
         import asyncio
 
+        if any(word in query for word in ("推荐", "搜索")) and not any(
+            word in query for word in ("规则", "条件", "限制")
+        ):
+            return []
         if not any(word in query for word in (
             "如何", "怎么", "怎样", "条件", "规则", "限制", "要求", "多久", "截止",
             "为什么", "?", "？", "能否", "可以吗", "是否可以",

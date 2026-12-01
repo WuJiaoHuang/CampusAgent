@@ -374,7 +374,7 @@ async def test_prepare_fails_closed_when_enrollment_lookup_fails(tmp_path):
     )
     await service.start()
     response = await service.chat("报名培训 7", "failed-prepare", "user-a")
-    assert response["answer"] == "无法准备操作：ToolResultError"
+    assert response["answer"] == "无法准备操作：暂时无法核实该操作所需的报名资料。"
     assert "pending_action" not in response
     assert writes == []
     await service.close()
@@ -434,7 +434,7 @@ async def test_prepare_scans_all_pages_before_declaring_no_active_enrollment(tmp
     )
     await service.start()
     response = await service.chat("报名培训 7", "pagination", "user-a")
-    assert response["answer"] == "无法准备操作：ValueError"
+    assert response["answer"] == "无法准备操作：该培训已有有效报名。"
     assert "pending_action" not in response
     assert calls == [1, 2]
     await service.close()

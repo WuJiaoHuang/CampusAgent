@@ -1,5 +1,6 @@
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import StructuredTool
@@ -40,6 +41,25 @@ def _patch_lifespan(monkeypatch):
     monkeypatch.setattr(api, "KnowledgeStore", FakeStore)
     monkeypatch.setattr(api, "McpBridge", FakeBridge)
     api.service.jwt_decoder = lambda token: {"sub": token}
+
+
+@pytest.mark.anyio
+async def test_retriever_suppresses_recommendation_and_filters_unrelated_sources():
+    from campus_agent.rag.store import SearchResult
+
+    class MixedStore(FakeStore):
+        def search(self, query, top_k):
+            return [
+                SearchResult("取消规则", 0.1, "cancellation_rules.md", "取消", ("cancel",)),
+                SearchResult("报名条件", 0.3, "enrollment_rules.md", "报名", ("create",)),
+                SearchResult("远距离文本", 0.9, "enrollment_rules.md", "报名", ("other",)),
+                SearchResult("无出处", 0.1, "enrollment_rules.md", "报名", ()),
+            ]
+
+    adapter = api.RetrieverAdapter(MixedStore())
+    assert not await adapter.search("请推荐可以报名的 Java 培训？")
+    hits = await adapter.search("报名培训需要满足什么条件？")
+    assert [hit["text"] for hit in hits] == ["报名条件"]
 
 
 def test_chat_requires_jwt(monkeypatch):
