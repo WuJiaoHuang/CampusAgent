@@ -510,7 +510,68 @@ async def test_verification_failure_marks_operation_uncertain(
 
 
 @pytest.mark.anyio
-async def test_checkpoint_mismatch_marks_confirmed_operation_uncertain(tmp_path):
+async def test_restart_after_confirmation_before_resume_dispatches_only_once(tmp_path, monkeypatch):
+    records, writes = [], []
+    settings = Settings(sqlite_path=tmp_path / "confirmed.sqlite3")
+    tools = _tools(records, writes)
+
+    async def interrupted_before_resume(*args):
+        raise RuntimeError("simulated process exit before resume")
+
+    service = AgentService(settings, CreateEnrollmentLlm(), tools=tools, jwt_decoder=_decoder)
+    try:
+        proposal = await service.chat("报名培训 7", "original", "user-a")
+        operation_id = proposal["pending_action"]["operation_id"]
+        monkeypatch.setattr(service, "_invoke", interrupted_before_resume)
+        with pytest.raises(RuntimeError, match="simulated process exit"):
+            await service.confirm("original", "user-a", operation_id, True)
+        assert writes == []
+    finally:
+        await service.close()
+
+    reopened = AgentService(settings, tools=tools, jwt_decoder=_decoder)
+    try:
+        recovered = await reopened.operation_status("original", "user-a", None)
+        assert recovered["operation_result"] == {
+            "operation_id": operation_id, "status": "CONFIRMED",
+        }
+        assert recovered["pending_action"]["arguments"] == {"training_id": 7}
+        assert recovered["pending_action"]["training"]["title"] == "测试培训"
+        assert "result" not in recovered["pending_action"]
+        for session, jwt in (("original", "user-b"), ("different", "user-a")):
+            foreign = await reopened.operation_status(session, jwt, operation_id)
+            assert "pending_action" not in foreign
+            with pytest.raises(ValueError):
+                await reopened.confirm(session, jwt, operation_id, True)
+        with pytest.raises(RuntimeError):
+            await reopened.confirm("original", "user-a", operation_id, False)
+        assert writes == []
+        results = await asyncio.gather(
+            reopened.confirm("original", "user-a", operation_id, True),
+            reopened.confirm("original", "user-a", operation_id, True),
+            return_exceptions=True,
+        )
+        assert sum(isinstance(item, RuntimeError) for item in results) == 1
+        success = next(item for item in results if isinstance(item, dict))
+        assert success["operation_result"]["status"] == "SUCCEEDED"
+        assert writes == [7]
+        stored = await reopened.operation_status("original", "user-a", operation_id)
+        assert stored["operation_result"] == success["operation_result"]
+        assert "pending_action" not in stored
+        thread = reopened._identity("user-a", "original")[1]
+        assert not reopened.actions.mark_checkpoint_mismatch(
+            operation_id, thread, "1", "CONFIRMED", {"verified": False}
+        )
+        assert (await reopened.operation_status("original", "user-a", operation_id)) == stored
+    finally:
+        await reopened.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("has_different_checkpoint", [False, True])
+async def test_checkpoint_mismatch_marks_confirmed_operation_uncertain(
+    tmp_path, has_different_checkpoint
+):
     records, writes = [], []
     service = AgentService(
         Settings(sqlite_path=tmp_path / "mismatch.sqlite3"),
@@ -519,6 +580,8 @@ async def test_checkpoint_mismatch_marks_confirmed_operation_uncertain(tmp_path)
         jwt_decoder=_decoder,
     )
     await service.start()
+    if has_different_checkpoint:
+        await service.chat("报名其他培训", "mismatch", "user-a")
     thread_id = service._identity("user-a", "mismatch")[1]
     action = service.actions.create(
         thread_id=thread_id,
@@ -528,13 +591,15 @@ async def test_checkpoint_mismatch_marks_confirmed_operation_uncertain(tmp_path)
         summary={"operation": "create_enrollment", "before_enrollment": None},
     )
     assert service.actions.approve(action["operation_id"], thread_id, "1")
-    blocked = await service.chat("继续", "mismatch", "user-a")
+    blocked = await service.operation_status("mismatch", "user-a", action["operation_id"])
     assert blocked["operation_result"]["status"] == "CONFIRMED"
     assert writes == []
     with pytest.raises(RuntimeError, match="待核实"):
         await service.confirm("mismatch", "user-a", action["operation_id"], True)
     stored = service.actions.get(action["operation_id"], thread_id, "1")
     assert stored["status"] == "UNCERTAIN"
+    with pytest.raises(RuntimeError):
+        await service.confirm("mismatch", "user-a", action["operation_id"], True)
     assert writes == []
     await service.close()
 

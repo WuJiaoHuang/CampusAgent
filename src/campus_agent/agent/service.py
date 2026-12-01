@@ -30,7 +30,7 @@ AGENT_POLICY = """你是 CampusAgent。对于实时业务数据必须调用工�
 
 ACTION_MESSAGES = {
     "PREPARED": "该操作需要明确确认后才会执行。",
-    "CONFIRMED": "已收到确认，正在执行。",
+    "CONFIRMED": "操作已确认，等待恢复执行。",
     "EXECUTING": "操作正在执行。",
     "SUCCEEDED": "操作已完成并核验成功。",
     "FAILED": "操作执行失败，请检查报名状态或操作条件。",
@@ -169,14 +169,21 @@ class AgentService:
             if action["status"] == "CONFIRMED" and not approved:
                 raise RuntimeError("操作已处理或状态已变化")
             if not await self._checkpoint_matches_pending(thread_id, operation_id):
-                self._mark_uncertain(
-                    action,
+                marked = actions.mark_checkpoint_mismatch(
+                    operation_id,
                     thread_id,
                     user_id,
-                    "checkpoint_mismatch",
-                    "无法证明原确认中断仍可安全恢复",
+                    action["status"],
+                    {
+                        "result": action.get("result"),
+                        "verified": False,
+                        "reason": "checkpoint_mismatch",
+                        "error_type": "无法证明原确认中断仍可安全恢复",
+                    },
                 )
-                raise RuntimeError("确认上下文无法安全恢复，操作结果待核实")
+                if marked:
+                    raise RuntimeError("确认上下文无法安全恢复，操作结果待核实")
+                raise RuntimeError("操作已处理或状态已变化")
             logger.info(
                 "agent confirmation resumed operation_id=%s approved=%s", operation_id, approved
             )
@@ -219,11 +226,12 @@ class AgentService:
         status = action["status"]
         response["answer"] = ACTION_MESSAGES[status]
         response["operation_result"] = {"operation_id": action["operation_id"], "status": status}
+        if status in {"PREPARED", "CONFIRMED"}:
+            response["pending_action"] = {
+                key: value for key, value in action.items() if key != "result"
+            }
         if status == "PREPARED":
-            response.update(
-                status="pending_confirmation",
-                pending_action={key: value for key, value in action.items() if key != "result"},
-            )
+            response["status"] = "pending_confirmation"
         return response
 
     async def operation_status(
@@ -639,27 +647,6 @@ class AgentService:
             else "遗留操作结果待核实，未自动重试写入。"
         )
         return {"answer": answer, "session_id": session_id, "tool_calls": [], "citations": []}
-
-    def _mark_uncertain(
-        self,
-        action: Mapping[str, Any],
-        thread_id: str,
-        user_id: str,
-        reason: str,
-        error_type: str,
-    ) -> None:
-        self._actions().finish(
-            action["operation_id"],
-            thread_id,
-            user_id,
-            "UNCERTAIN",
-            {
-                "result": action.get("result"),
-                "verified": False,
-                "reason": reason,
-                "error_type": error_type,
-            },
-        )
 
     async def _all_enrollments(self) -> list[Mapping[str, Any]]:
         """Read every enrollment page or fail closed when pagination is inconsistent."""

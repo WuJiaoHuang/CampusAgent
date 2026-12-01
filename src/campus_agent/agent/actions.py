@@ -126,6 +126,21 @@ class PendingActionStore:
         self._connection.commit()
         return cursor.rowcount == 1
 
+    def mark_checkpoint_mismatch(
+        self, operation_id: str, thread_id: str, user_id: str, expected_status: str,
+        result: dict[str, Any],
+    ) -> bool:
+        with self._connection:
+            cursor = self._connection.execute(
+                "UPDATE pending_actions SET status='UNCERTAIN',result_json=?,"
+                "updated_at=CURRENT_TIMESTAMP "
+                "WHERE operation_id=? AND thread_id=? AND user_id=? AND status=? "
+                "AND status IN ('PREPARED','CONFIRMED')",
+                (json.dumps(result, ensure_ascii=False), operation_id, thread_id, user_id,
+                 expected_status),
+            )
+        return cursor.rowcount == 1
+
     def finish(
         self,
         operation_id: str,
